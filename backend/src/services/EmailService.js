@@ -1,5 +1,5 @@
 /**
- * FishGuard AI - Email Management, Threat Intelligence & Real-Time IMAP Service
+ * FishGuard AI - Email Management, Threat Intelligence & Multi-Account Real-Time IMAP Service
  */
 
 const http = require('http');
@@ -11,7 +11,144 @@ class EmailService {
     this.io = io;
     this.analyzer = new PhishingAnalyzerEngine();
     this.emails = [];
-    this.syncConfig = {
+
+    // Multi-Account Management Storage
+    this.accounts = [
+      {
+        id: 'acc-default',
+        emailAddress: 'kavyasrireddy28@gmail.com',
+        provider: 'Gmail',
+        imapHost: 'imap.gmail.com',
+        imapPort: 993,
+        password: '',
+        useTls: true,
+        isAutoQuarantineEnabled: true,
+        lastSyncTimestamp: null,
+        syncStatus: 'Configured',
+        isActive: true,
+        addedAt: new Date().toISOString()
+      }
+    ];
+    this.activeAccountId = 'acc-default';
+
+    this.pollingTimer = null;
+    this.seenMessageIds = new Set();
+
+    // Initialize repository
+    this.init();
+  }
+
+  async init() {
+    console.log('[FishGuard-Backend] Initializing email repository with advanced threat models...');
+    for (const raw of mockEmails) {
+      const scanResult = await this.analyzer.analyze(raw);
+      this.emails.push({
+        ...raw,
+        accountId: 'acc-default',
+        scan: scanResult
+      });
+      this.seenMessageIds.add(raw.id);
+    }
+  }
+
+  /**
+   * Returns list of connected email accounts with passwords sanitized
+   */
+  getAccounts() {
+    return this.accounts.map(acc => ({
+      ...acc,
+      password: acc.password ? '••••••••••••••••' : '',
+      hasPassword: Boolean(acc.password),
+      isActive: acc.id === this.activeAccountId
+    }));
+  }
+
+  /**
+   * Get active account config
+   */
+  getActiveAccount() {
+    const acc = this.accounts.find(a => a.id === this.activeAccountId) || this.accounts[0];
+    return acc ? {
+      ...acc,
+      password: acc.password ? '••••••••••••••••' : '',
+      hasPassword: Boolean(acc.password)
+    } : null;
+  }
+
+  /**
+   * Add a new email account (Unlimited Multi-Account support)
+   */
+  addAccount(accountData) {
+    if (!accountData.emailAddress) {
+      throw new Error('Email address is required');
+    }
+
+    // Check if account already exists
+    const existing = this.accounts.find(a => a.emailAddress.toLowerCase() === accountData.emailAddress.toLowerCase());
+    if (existing) {
+      // Update existing
+      existing.provider = accountData.provider || existing.provider || 'Gmail';
+      existing.imapHost = accountData.imapHost || existing.imapHost || 'imap.gmail.com';
+      existing.imapPort = accountData.imapPort || existing.imapPort || 993;
+      if (accountData.password && !accountData.password.includes('•')) {
+        existing.password = accountData.password;
+      }
+      existing.useTls = accountData.useTls !== false;
+      this.activeAccountId = existing.id;
+      return existing;
+    }
+
+    const newId = 'acc-' + Date.now();
+    const newAcc = {
+      id: newId,
+      emailAddress: accountData.emailAddress.trim(),
+      provider: accountData.provider || 'Gmail',
+      imapHost: accountData.imapHost || 'imap.gmail.com',
+      imapPort: Number(accountData.imapPort) || 993,
+      password: accountData.password || '',
+      useTls: accountData.useTls !== false,
+      isAutoQuarantineEnabled: accountData.isAutoQuarantineEnabled !== false,
+      lastSyncTimestamp: null,
+      syncStatus: 'Connected',
+      isActive: true,
+      addedAt: new Date().toISOString()
+    };
+
+    this.accounts.push(newAcc);
+    this.activeAccountId = newId;
+    return newAcc;
+  }
+
+  /**
+   * Switch the active email account
+   */
+  switchAccount(accountId) {
+    const acc = this.accounts.find(a => a.id === accountId);
+    if (!acc) {
+      throw new Error('Account not found');
+    }
+    this.activeAccountId = accountId;
+    return this.getActiveAccount();
+  }
+
+  /**
+   * Delete a connected account
+   */
+  deleteAccount(accountId) {
+    if (this.accounts.length <= 1) {
+      throw new Error('Cannot delete the only remaining account. Add another account first.');
+    }
+    this.accounts = this.accounts.filter(a => a.id !== accountId);
+    if (this.activeAccountId === accountId) {
+      this.activeAccountId = this.accounts[0].id;
+    }
+    return this.getAccounts();
+  }
+
+  // Get backwards-compatible syncConfig object
+  get syncConfig() {
+    const active = this.accounts.find(a => a.id === this.activeAccountId) || this.accounts[0];
+    return active || {
       emailAddress: '',
       provider: 'Gmail',
       imapHost: 'imap.gmail.com',
@@ -24,28 +161,15 @@ class EmailService {
       lastSyncTimestamp: null,
       syncStatus: 'Configured'
     };
-
-    this.pollingTimer = null;
-    this.seenMessageIds = new Set();
-
-    // Initialize repository
-    this.init();
   }
 
-  async init() {
-    console.log('[FishGuard-Backend] Initializing email repository...');
-    for (const raw of mockEmails) {
-      const scanResult = await this.analyzer.analyze(raw);
-      this.emails.push({
-        ...raw,
-        scan: scanResult
-      });
-      this.seenMessageIds.add(raw.id);
-    }
-  }
-
-  getAllEmails(filter = 'ALL', searchQuery = '') {
+  getAllEmails(filter = 'ALL', searchQuery = '', accountId = null) {
     let result = [...this.emails];
+
+    // Filter by specific account if requested
+    if (accountId && accountId !== 'ALL') {
+      result = result.filter(e => e.accountId === accountId || (!e.accountId && accountId === this.activeAccountId));
+    }
 
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
@@ -83,12 +207,14 @@ class EmailService {
   async processIncomingEmail(emailData) {
     const id = emailData.id || ('em-' + Date.now());
     const urls = emailData.urls || this.analyzer.extractUrls(emailData.body);
+    const targetAccount = this.accounts.find(a => a.id === this.activeAccountId) || this.accounts[0];
 
     const emailPayload = {
       id,
+      accountId: emailData.accountId || this.activeAccountId,
       sender: emailData.sender || 'unknown@domain.com',
       senderName: emailData.senderName || emailData.sender || 'Unknown Sender',
-      recipient: emailData.recipient || this.syncConfig.emailAddress || 'user@inbox.com',
+      recipient: emailData.recipient || targetAccount?.emailAddress || 'user@inbox.com',
       subject: emailData.subject || 'No Subject',
       body: emailData.body || '',
       urls,
@@ -103,7 +229,7 @@ class EmailService {
     const scanResult = await this.analyzer.analyze(emailPayload);
     emailPayload.scan = scanResult;
 
-    if (this.syncConfig.isAutoQuarantineEnabled && scanResult.verdict === 'PHISHING') {
+    if (targetAccount?.isAutoQuarantineEnabled && scanResult.verdict === 'PHISHING') {
       emailPayload.isQuarantined = true;
     }
 
@@ -120,6 +246,7 @@ class EmailService {
           sender: emailPayload.sender,
           riskScore: scanResult.riskScore,
           isReal: emailPayload.isRealEmail,
+          humanExplanation: scanResult.humanExplanation,
           message: emailPayload.isRealEmail 
             ? '🚨 REAL INBOX THREAT: Malicious phishing email detected in your inbox!'
             : 'CRITICAL: Phishing email detected and quarantined!'
@@ -131,61 +258,31 @@ class EmailService {
   }
 
   /**
-   * Syncs real emails from the user's real email inbox via the ML engine's IMAP client
+   * Syncs real emails from the currently active user account inbox
    */
-  async syncRealEmails(limit = 10) {
-    if (!this.syncConfig.emailAddress || !this.syncConfig.password) {
-      throw new Error('Please configure your email address and App Password in the Email Integration tab first.');
+  async syncRealEmails(limit = 10, targetAccountId = null) {
+    const account = this.accounts.find(a => a.id === (targetAccountId || this.activeAccountId)) || this.accounts[0];
+
+    if (!account || !account.emailAddress || !account.password) {
+      throw new Error(`Please configure credentials for account '${account?.emailAddress || 'active account'}' with a Google App Password.`);
     }
 
-    const payload = JSON.stringify({
-      host: this.syncConfig.imapHost || 'imap.gmail.com',
-      port: this.syncConfig.imapPort || 993,
-      username: this.syncConfig.emailAddress,
-      password: this.syncConfig.password,
-      use_ssl: this.syncConfig.useTls !== false,
+    const { runImapBridge } = require('./ImapBridge');
+    const result = await runImapBridge('fetch', {
+      host: account.imapHost || 'imap.gmail.com',
+      port: account.imapPort || 993,
+      username: account.emailAddress,
+      password: account.password,
+      use_ssl: account.useTls !== false,
       folder: 'INBOX',
       limit
     });
 
-    const mlHost = new URL(this.analyzer.mlServiceUrl);
-    const fetchedEmails = await new Promise((resolve, reject) => {
-      const req = http.request({
-        hostname: mlHost.hostname,
-        port: mlHost.port || 8001,
-        path: '/imap/fetch',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        },
-        timeout: 15000
-      }, (res) => {
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(data);
-            if (parsed.success) {
-              resolve(parsed.emails || []);
-            } else {
-              reject(new Error(parsed.error || 'Failed to fetch from IMAP server'));
-            }
-          } catch (e) {
-            reject(new Error('Invalid response from IMAP service: ' + data));
-          }
-        });
-      });
+    if (!result.success) {
+      throw new Error(result.error || 'Failed to fetch emails from IMAP server');
+    }
 
-      req.on('error', reject);
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('IMAP connection timed out'));
-      });
-
-      req.write(payload);
-      req.end();
-    });
+    const fetchedEmails = result.emails || [];
 
     // Process each fetched real email through the AI threat engine
     const newlyAdded = [];
@@ -193,14 +290,17 @@ class EmailService {
       if (!this.seenMessageIds.has(rawEmail.id)) {
         const processed = await this.processIncomingEmail({
           ...rawEmail,
+          accountId: account.id,
           isRealEmail: true
         });
         newlyAdded.push(processed);
       }
     }
 
-    this.syncConfig.lastSyncTimestamp = new Date().toISOString();
+    account.lastSyncTimestamp = new Date().toISOString();
     return {
+      accountId: account.id,
+      emailAddress: account.emailAddress,
       fetchedCount: fetchedEmails.length,
       newlyAnalyzed: newlyAdded.length,
       emails: newlyAdded
@@ -244,7 +344,8 @@ class EmailService {
       'Malicious Links': 0,
       'Social Engineering': 0,
       'Credential Harvesting': 0,
-      'Malicious Attachment': 0
+      'Malicious Attachment': 0,
+      'Quishing (QR Phishing)': 0
     };
 
     this.emails.forEach(e => {
@@ -269,6 +370,8 @@ class EmailService {
     const averageRisk = total > 0 ? Math.round(totalRisk / total) : 0;
     const threatDetectionRate = total > 0 ? Math.round(((phishingCount + suspiciousCount) / total) * 100) : 0;
 
+    const activeAcc = this.getActiveAccount();
+
     return {
       totalEmailsScanned: total,
       realEmailsCount,
@@ -279,41 +382,30 @@ class EmailService {
       averageRiskScore: averageRisk,
       threatDetectionRate,
       categoryBreakdown,
-      syncConfig: {
-        ...this.syncConfig,
-        password: this.syncConfig.password ? '••••••••••••••••' : ''
-      }
+      activeAccount: activeAcc,
+      totalConnectedAccounts: this.accounts.length,
+      syncConfig: activeAcc
     };
   }
 
   updateSyncConfig(newConfig) {
-    this.syncConfig = {
-      ...this.syncConfig,
-      ...newConfig
-    };
-
-    // Toggle background polling listener if requested
-    if (this.syncConfig.isLivePollingActive && !this.pollingTimer) {
-      const intervalMs = Math.max(1, this.syncConfig.syncIntervalMinutes || 2) * 60 * 1000;
-      console.log(`[FishGuard-IMAP] Starting live background email sync every ${intervalMs / 1000}s`);
-      this.pollingTimer = setInterval(async () => {
-        try {
-          console.log('[FishGuard-IMAP] Polling inbox for new messages...');
-          await this.syncRealEmails(5);
-        } catch (e) {
-          console.log('[FishGuard-IMAP] Polling check:', e.message);
-        }
-      }, intervalMs);
-    } else if (!this.syncConfig.isLivePollingActive && this.pollingTimer) {
-      clearInterval(this.pollingTimer);
-      this.pollingTimer = null;
-      console.log('[FishGuard-IMAP] Live background polling stopped.');
+    const account = this.accounts.find(a => a.id === this.activeAccountId) || this.accounts[0];
+    if (account) {
+      if (newConfig.emailAddress) account.emailAddress = newConfig.emailAddress.trim();
+      if (newConfig.provider) account.provider = newConfig.provider;
+      if (newConfig.imapHost) account.imapHost = newConfig.imapHost;
+      if (newConfig.imapPort) account.imapPort = Number(newConfig.imapPort);
+      if (newConfig.password && !newConfig.password.includes('•')) {
+        account.password = newConfig.password;
+      }
+      if (newConfig.useTls !== undefined) account.useTls = newConfig.useTls;
+      if (newConfig.isAutoQuarantineEnabled !== undefined) {
+        account.isAutoQuarantineEnabled = newConfig.isAutoQuarantineEnabled;
+      }
+      account.lastSyncTimestamp = new Date().toISOString();
     }
 
-    return {
-      ...this.syncConfig,
-      password: this.syncConfig.password ? '••••••••••••••••' : ''
-    };
+    return this.getActiveAccount();
   }
 }
 

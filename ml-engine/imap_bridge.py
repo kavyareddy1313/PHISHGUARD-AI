@@ -6,6 +6,7 @@ Fetches, decodes, and parses real incoming emails for real-time AI security insp
 
 import imaplib
 import email
+import email.message
 from email.header import decode_header
 import re
 import ssl
@@ -137,11 +138,22 @@ class ImapClient:
         self.host = host
         self.port = port
         self.username = username
-        self.password = password
+        raw_pwd = str(password or "")
+        clean_pwd = re.sub(r'[\s\u200b\u00a0\r\n\t]+', '', raw_pwd)
+        
+        # Check if user accidentally pasted masked bullet dots
+        if any(c in clean_pwd for c in ['•', '●', '·', '∗', '▪', '■']) or (clean_pwd and any(ord(c) > 127 for c in clean_pwd)):
+            raise ValueError("You pasted masked bullet dots (••••) or non-English characters! Please type or copy the actual 16 English letters (e.g. abcd efgh ijkl mnop) from Google.")
+
+        self.password = clean_pwd
+        self.username = (username or "").strip()
         self.use_ssl = use_ssl
 
     def connect(self) -> imaplib.IMAP4:
         """Establishes SSL or TLS connection to the IMAP server."""
+        if not self.username or not self.password:
+            raise ValueError("Email address and Google App Password are required.")
+
         if self.use_ssl:
             ssl_context = ssl.create_default_context()
             client = imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl_context)
@@ -203,6 +215,13 @@ class ImapClient:
                     parsed_emails.append(parsed)
                     
             return parsed_emails
+        except imaplib.IMAP4.error as e:
+            err_msg = str(e)
+            if "AUTHENTICATIONFAILED" in err_msg or "Invalid credentials" in err_msg:
+                raise ValueError("Authentication failed. For Gmail, please use a 16-character Google App Password (from myaccount.google.com/apppasswords), NOT your normal account password.")
+            raise ValueError(f"IMAP Error: {err_msg}")
+        except Exception as e:
+            raise ValueError(str(e))
         finally:
             if client:
                 try:
@@ -210,3 +229,30 @@ class ImapClient:
                     client.logout()
                 except Exception:
                     pass
+
+if __name__ == '__main__':
+    import sys
+    import json
+    if len(sys.argv) > 2:
+        action = sys.argv[1]
+        try:
+            payload = json.loads(sys.argv[2])
+            host = payload.get('host', 'imap.gmail.com')
+            port = int(payload.get('port', 993))
+            username = payload.get('username', '')
+            password = payload.get('password', '')
+            use_ssl = payload.get('use_ssl', True)
+            client = ImapClient(host, port, username, password, use_ssl)
+            
+            if action == 'test':
+                res = client.test_connection()
+                print(json.dumps(res))
+            elif action == 'fetch':
+                folder = payload.get('folder', 'INBOX')
+                limit = int(payload.get('limit', 10))
+                emails = client.fetch_recent_emails(folder, limit)
+                print(json.dumps({'success': True, 'count': len(emails), 'emails': emails}))
+            else:
+                print(json.dumps({'success': False, 'error': f'Unknown action: {action}'}))
+        except Exception as e:
+            print(json.dumps({'success': False, 'error': str(e)}))

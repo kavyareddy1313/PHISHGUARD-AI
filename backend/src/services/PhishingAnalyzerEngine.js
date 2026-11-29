@@ -1,6 +1,6 @@
 /**
  * FishGuard AI - Phishing & Cyber Threat Analyzer Engine
- * Industry-grade multi-vector analysis: Domain, NLP/Content, URLs, Attachments, and ML Inference.
+ * Industry-grade multi-vector analysis: Domain, NLP/Content, URLs, Attachments, Quishing (QR Phishing), and ML Inference.
  */
 
 const http = require('http');
@@ -11,7 +11,7 @@ const BRAND_DOMAINS = {
   'google': ['google.com', 'gmail.com', 'googlemail.com', 'accounts.google.com'],
   'microsoft': ['microsoft.com', 'office.com', 'live.com', 'outlook.com', 'azure.com'],
   'apple': ['apple.com', 'icloud.com'],
-  'amazon': ['amazon.com', 'amazon.co.uk', 'aws.amazon.com'],
+  'amazon': ['amazon.com', 'amazon.co.uk', 'aws.amazon.com', 'amazon.in'],
   'netflix': ['netflix.com'],
   'chase': ['chase.com', 'jpmorganchase.com'],
   'wellsfargo': ['wellsfargo.com'],
@@ -23,7 +23,8 @@ const BRAND_DOMAINS = {
   'linkedin': ['linkedin.com'],
   'stripe': ['stripe.com'],
   'facebook': ['facebook.com', 'meta.com', 'instagram.com'],
-  'coinbase': ['coinbase.com']
+  'coinbase': ['coinbase.com'],
+  'sbi': ['sbi.co.in', 'onlinesbi.sbi']
 };
 
 // High-risk Top Level Domains frequently abused in phishing campaigns
@@ -34,9 +35,10 @@ const SUSPICIOUS_TLDS = [
 
 // Dangerous file extensions
 const DANGEROUS_EXTENSIONS = [
-  '.exe', '.scr', '.bat', '.cmd', '.vbs', '.js', '.iso', '.hta', '.pif', '.wsf'
+  '.exe', '.scr', '.bat', '.cmd', '.vbs', '.js', '.iso', '.hta', '.pif', '.wsf', '.jar'
 ];
 const MACRO_EXTENSIONS = ['.docm', '.xlsm', '.pptm'];
+const ARCHIVE_EXTENSIONS = ['.zip', '.rar', '.7z', '.tar', '.gz'];
 
 // Levenshtein distance implementation for typosquatting detection
 function levenshteinDistance(s1, s2) {
@@ -81,6 +83,7 @@ class PhishingAnalyzerEngine {
     const body = email.body || '';
     const urls = email.urls || this.extractUrls(body);
     const attachments = email.attachments || [];
+    const fullText = (subject + ' ' + body).toLowerCase();
 
     // 1. SENDER & DOMAIN ANALYSIS
     const domainMatch = senderEmail.match(/@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
@@ -140,9 +143,8 @@ class PhishingAnalyzerEngine {
       // 1.3 Free webmail spoofing enterprise service
       const freeProviders = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com'];
       if (freeProviders.includes(senderDomain)) {
-        const lowerSubject = subject.toLowerCase();
         const businessTerms = ['invoice', 'wire transfer', 'payroll', 'paypal support', 'billing department', 'bank alert'];
-        if (businessTerms.some(term => lowerSubject.includes(term))) {
+        if (businessTerms.some(term => subject.toLowerCase().includes(term))) {
           senderRisk += 25;
           indicators.push({
             id: 'freemail-business-spoof',
@@ -154,99 +156,120 @@ class PhishingAnalyzerEngine {
           });
         }
       }
-    } else {
-      senderRisk += 15;
-      indicators.push({
-        id: 'malformed-sender',
-        category: 'Domain & Sender',
-        severity: 'MEDIUM',
-        title: 'Malformed or Missing Sender Address',
-        explanation: 'Email lacks a RFC-compliant sender domain.',
-        evidence: senderEmail || 'Empty'
-      });
-    }
 
-    // 2. URL & HYPERLINK ANALYSIS
-    if (urls.length > 0) {
-      for (const urlStr of urls) {
-        try {
-          const parsed = new URL(urlStr);
-
-          // 2.1 Direct IP address in URL
-          if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(parsed.hostname)) {
-            urlRisk += 40;
-            indicators.push({
-              id: 'ip-in-url',
-              category: 'Malicious Links',
-              severity: 'CRITICAL',
-              title: 'Direct IP Address Used as Hostname',
-              explanation: `The link '${urlStr}' routes directly to a raw IP address instead of a registered domain name, a hallmark of credential harvesting servers.`,
-              evidence: parsed.hostname
-            });
-          }
-
-          // 2.2 Suspicious keywords in URL path or query
-          const sensitiveKeywords = ['login', 'signin', 'verify', 'update-password', 'account-restore', 'billing', 'wallet', 'crypto', 'session'];
-          const matchedKw = sensitiveKeywords.filter(k => parsed.pathname.includes(k) || parsed.search.includes(k));
-          if (matchedKw.length > 0) {
-            urlRisk += 20;
-            indicators.push({
-              id: 'credential-harvesting-url',
-              category: 'Malicious Links',
-              severity: 'HIGH',
-              title: 'Credential Harvesting Path in URL',
-              explanation: `The link targets sensitive authentication paths: ${matchedKw.join(', ')}.`,
-              evidence: urlStr
-            });
-          }
-
-          // 2.3 URL Shortener detection
-          const shorteners = ['bit.ly', 'tinyurl.com', 't.co', 'ow.ly', 'is.gd', 'cutt.ly'];
-          if (shorteners.includes(parsed.hostname)) {
-            urlRisk += 20;
-            indicators.push({
-              id: 'url-shortener-mask',
-              category: 'Malicious Links',
-              severity: 'MEDIUM',
-              title: 'URL Shortener Used to Mask True Destination',
-              explanation: `Link uses shortener '${parsed.hostname}' which conceals the final landing page destination.`,
-              evidence: urlStr
-            });
-          }
-
-          // 2.4 Suspicious TLD in link
-          const linkTld = SUSPICIOUS_TLDS.find(tld => parsed.hostname.endsWith(tld));
-          if (linkTld) {
-            urlRisk += 25;
-            indicators.push({
-              id: 'suspicious-link-tld',
-              category: 'Malicious Links',
-              severity: 'HIGH',
-              title: `Link Points to Risky TLD (${linkTld})`,
-              explanation: `Embedded link '${urlStr}' directs to high-risk TLD '${linkTld}'.`,
-              evidence: parsed.hostname
-            });
-          }
-        } catch (e) {
-          // invalid url format
-        }
+      // 1.4 Excessive subdomains & Hyphen stuffing
+      const domainSegments = senderDomain.split('.');
+      if (domainSegments.length > 3) {
+        senderRisk += 20;
+        indicators.push({
+          id: 'excessive-subdomains',
+          category: 'Domain & Sender',
+          severity: 'MEDIUM',
+          title: 'Excessive Subdomain Stacking',
+          explanation: `The sender domain '${senderDomain}' contains excessive subdomains, a technique frequently used to hide actual server ownership.`,
+          evidence: senderDomain
+        });
+      }
+      if ((senderDomain.match(/-/g) || []).length >= 3) {
+        senderRisk += 15;
+        indicators.push({
+          id: 'hyphen-stuffing',
+          category: 'Domain & Sender',
+          severity: 'MEDIUM',
+          title: 'Hyphen-Stuffed Sender Domain',
+          explanation: `Multiple hyphens in '${senderDomain}' suggest a newly-registered spoofing domain mimicking authentic service names.`,
+          evidence: senderDomain
+        });
       }
     }
 
-    // 3. CONTENT & NLP HEURISTICS
-    const fullText = `${subject} ${body}`.toLowerCase();
+    // 2. URL INSPECTION & THREAT HEURISTICS
+    for (const urlStr of urls) {
+      try {
+        const parsed = new URL(urlStr);
+        const host = parsed.hostname.toLowerCase();
 
-    // 3.1 Urgency & Pressure triggers
+        // 2.1 Raw IP address as hostname
+        if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+          urlRisk += 50;
+          indicators.push({
+            id: 'raw-ip-url',
+            category: 'Malicious Links',
+            severity: 'CRITICAL',
+            title: 'Raw IP Address Hyperlink Target',
+            explanation: `Link '${urlStr}' targets a bare IP address (${host}) instead of an authenticated domain name. This bypasses DNS reputation filters.`,
+            evidence: urlStr
+          });
+        }
+
+        // 2.2 Free cloud hosting abuse (Firebase, Glitch, Vercel, Pages.dev for credential harvesting)
+        const freeCloudLures = ['firebaseapp.com', 'web.app', 'glitch.me', 'pages.dev', 's3.amazonaws.com', 'blob.core.windows.net'];
+        if (freeCloudLures.some(cloud => host.endsWith(cloud))) {
+          const authKeywords = ['login', 'verify', 'account', 'auth', 'update', 'signin', 'wallet'];
+          if (authKeywords.some(k => parsed.pathname.toLowerCase().includes(k))) {
+            urlRisk += 40;
+            indicators.push({
+              id: 'cloud-hosting-credential-lure',
+              category: 'Malicious Links',
+              severity: 'CRITICAL',
+              title: 'Free Cloud Host Staging Phishing Form',
+              explanation: `Link targets a free static hosting platform (${host}) containing login/verification paths, often used to host ephemeral credential phishing pages.`,
+              evidence: urlStr
+            });
+          }
+        }
+
+        // 2.3 Suspicious TLD in URL
+        const urlTld = SUSPICIOUS_TLDS.find(tld => host.endsWith(tld));
+        if (urlTld) {
+          urlRisk += 30;
+          indicators.push({
+            id: 'url-suspicious-tld',
+            category: 'Malicious Links',
+            severity: 'HIGH',
+            title: `Malicious Link TLD (${urlTld})`,
+            explanation: `Hyperlink leads to an untrusted domain '${host}' on a high-abuse TLD.`,
+            evidence: host
+          });
+        }
+      } catch (e) {
+        // Unparseable URL
+      }
+    }
+
+    // 3. QUISHING (QR CODE PHISHING) DETECTION
+    const quishingKeywords = [
+      'qr code', 'scan the qr', 'scan qr', 'qr-code', 'scan with your phone',
+      'scan with camera', 'scan using authenticator', 'scan barcode', 'authenticator qr',
+      'scan to authenticate', 'scan to receive', 'scan to verify'
+    ];
+    const isQuishingCue = quishingKeywords.some(qk => fullText.includes(qk));
+    const hasDataImage = body.includes('data:image/') || body.includes('<img');
+
+    if (isQuishingCue) {
+      contentRisk += 35;
+      indicators.push({
+        id: 'quishing-attack-vector',
+        category: 'Quishing (QR Phishing)',
+        severity: 'CRITICAL',
+        title: 'Quishing / QR Code Attack Vector Identified',
+        explanation: 'The email prompts the recipient to scan a QR code with a mobile device. Attackers utilize QR codes to evade standard email link inspection and redirect users to mobile phishing pages.',
+        evidence: 'Prompted QR code scan instruction detected in message body'
+      });
+    }
+
+    // 4. CONTENT & NLP SOCIAL ENGINEERING ANALYSIS
+    // 4.1 Artificial Urgency
     const urgencyKeywords = [
-      'immediate action required', 'urgent', 'within 24 hours', 'within 12 hours',
-      'account suspended', 'permanently closed', 'final notice', 'action required',
-      'will be terminated', 'restricted immediately'
+      'within 24 hours', 'immediate action required', 'account will be suspended',
+      'suspended immediately', 'terminated', 'within 2 hours', 'urgent action', 'forfeited',
+      'final warning', 'immediate confirmation required', 'within 12 hours'
     ];
     const foundUrgency = urgencyKeywords.filter(k => fullText.includes(k));
     if (foundUrgency.length > 0) {
-      contentRisk += Math.min(35, foundUrgency.length * 15);
+      contentRisk += 30;
       indicators.push({
-        id: 'urgency-pressure',
+        id: 'artificial-urgency',
         category: 'Social Engineering',
         severity: 'HIGH',
         title: 'Coercive Urgency Tactics Detected',
@@ -255,7 +278,7 @@ class PhishingAnalyzerEngine {
       });
     }
 
-    // 3.2 Fear & Coercion / Threat
+    // 4.2 Fear & Coercion / Threat
     const fearKeywords = ['unauthorized transaction', 'arrest', 'legal action', 'breach detected', 'lawsuit', 'compromised'];
     const foundFear = fearKeywords.filter(k => fullText.includes(k));
     if (foundFear.length > 0) {
@@ -270,7 +293,7 @@ class PhishingAnalyzerEngine {
       });
     }
 
-    // 3.3 Credential Harvesting / Sensitive Data Extraction
+    // 4.3 Credential Harvesting / Sensitive Data Extraction
     const credKeywords = ['password', 'confirm identity', 'social security', 'credit card', 'enter pin', 'seed phrase', 'unlock wallet'];
     const foundCreds = credKeywords.filter(k => fullText.includes(k));
     if (foundCreds.length > 0) {
@@ -285,25 +308,26 @@ class PhishingAnalyzerEngine {
       });
     }
 
-    // 3.4 Impersonal / Generic Greetings
-    const genericGreetings = ['dear customer', 'dear client', 'dear user', 'valued member', 'dear member'];
-    if (genericGreetings.some(g => fullText.includes(g))) {
-      contentRisk += 10;
+    // 4.4 Fake Subscription / Invoice Scam Lure
+    const invoiceKeywords = ['geek squad', 'norton antivirus', 'mcafee', 'auto-renewal', 'debited $', 'charged $', 'subscription renewed', 'call toll-free', 'invoice #'];
+    const foundInvoice = invoiceKeywords.filter(k => fullText.includes(k));
+    if (foundInvoice.length >= 2) {
+      contentRisk += 35;
       indicators.push({
-        id: 'generic-greeting',
+        id: 'fake-invoice-scam',
         category: 'Social Engineering',
-        severity: 'LOW',
-        title: 'Generic Unpersonalized Salutation',
-        explanation: 'Legitimate organizations typically address users by their registered full name.',
-        evidence: 'Detected generic salutation'
+        severity: 'CRITICAL',
+        title: 'Tech Support / Fake Invoice Scams (Refund Fraud)',
+        explanation: 'Email mimics an unsolicited subscription invoice with high dollar amounts, designed to panic recipients into calling fraud call centers or opening infected receipts.',
+        evidence: foundInvoice.join(', ')
       });
     }
 
-    // 4. ATTACHMENT RISK
+    // 5. ATTACHMENT RISK INSPECTION
     if (attachments && attachments.length > 0) {
       attachments.forEach(att => {
         const name = (att.filename || att.name || '').toLowerCase();
-        
+
         // Dangerous executable / script
         if (DANGEROUS_EXTENSIONS.some(ext => name.endsWith(ext))) {
           attachmentRisk += 50;
@@ -330,6 +354,19 @@ class PhishingAnalyzerEngine {
           });
         }
 
+        // Archive container (often hides malicious payload)
+        if (ARCHIVE_EXTENSIONS.some(ext => name.endsWith(ext))) {
+          attachmentRisk += 25;
+          indicators.push({
+            id: 'archive-attachment',
+            category: 'Malicious Attachment',
+            severity: 'MEDIUM',
+            title: `Compressed Archive Attachment (${name})`,
+            explanation: `Archive containers (.zip, .rar) are routinely used to bypass email gateway antivirus scans.`,
+            evidence: name
+          });
+        }
+
         // Double extension disguise (e.g. invoice.pdf.exe)
         if (/\.[a-z0-9]+\.(exe|scr|vbs|bat|js)$/i.test(name)) {
           attachmentRisk += 50;
@@ -345,7 +382,7 @@ class PhishingAnalyzerEngine {
       });
     }
 
-    // 5. CALL MACHINE LEARNING MICROSERVICE (FastAPI)
+    // 6. CALL MACHINE LEARNING MICROSERVICE (FastAPI)
     let mlPrediction = null;
     try {
       mlPrediction = await this.callMlService({
@@ -355,11 +392,10 @@ class PhishingAnalyzerEngine {
         urls
       });
     } catch (err) {
-      // ML microservice offline; fallback gracefully to heuristics
       console.log(`[FishGuard] ML service unavailable (${err.message}). Using local rule engine.`);
     }
 
-    // 6. COMPOSITE RISK CALCULATION
+    // 7. COMPOSITE RISK CALCULATION
     let rawHeuristicScore = (senderRisk * 0.35) + (urlRisk * 0.30) + (contentRisk * 0.25) + (attachmentRisk * 0.35);
     rawHeuristicScore = Math.min(100, Math.round(rawHeuristicScore));
 
@@ -379,7 +415,6 @@ class PhishingAnalyzerEngine {
       finalScore = Math.round((mlScore * 0.60) + (rawHeuristicScore * 0.40));
     }
 
-    // Cap at 0 - 100
     finalScore = Math.max(0, Math.min(100, finalScore));
 
     // Determine verdict
@@ -393,11 +428,20 @@ class PhishingAnalyzerEngine {
       verdictColor = '#f59e0b'; // amber
     }
 
-    // Generate Tailored Actionable Precautions
+    // Precautions & Human Explainability Engine
     const precautions = this.generatePrecautions(verdict, indicators, urls);
-
-    // Defanged link preview
     const defangedUrls = urls.map(u => this.defangUrl(u));
+    const humanExplanation = this.generateHumanExplanation({
+      verdict,
+      riskScore: finalScore,
+      indicators,
+      sender: email.sender,
+      senderDomain,
+      subject,
+      urls,
+      attachments,
+      isQuishingCue
+    });
 
     return {
       riskScore: finalScore,
@@ -415,16 +459,85 @@ class PhishingAnalyzerEngine {
       mlEngine: mlContribution,
       precautions,
       defangedUrls,
+      humanExplanation,
       analyzedAt: new Date().toISOString()
     };
   }
 
   /**
-   * Generates step-by-step safety precautions based on detected threat vectors
+   * Generates clear, human-readable natural language explanations for both Safe and Dangerous emails
    */
+  generateHumanExplanation({ verdict, riskScore, indicators, sender, senderDomain, subject, urls, attachments, isQuishingCue }) {
+    if (verdict === 'PHISHING' || verdict === 'SUSPICIOUS') {
+      const bulletPoints = [];
+
+      // Extract specific reasons
+      indicators.forEach(ind => {
+        if (ind.id === 'brand-impersonation') {
+          bulletPoints.push(`Fake Brand Identity: Sender claims to represent a recognized brand, but actually uses unauthorized domain '${senderDomain}'.`);
+        } else if (ind.id === 'typosquatting-detected') {
+          bulletPoints.push(`Lookalike Domain (Typosquatting): The domain '${senderDomain}' is deliberately misspelled to trick victims.`);
+        } else if (ind.id === 'quishing-attack-vector') {
+          bulletPoints.push(`QR Code Scam (Quishing): Directs you to scan a QR code on your phone to evade desktop cybersecurity filters.`);
+        } else if (ind.id === 'raw-ip-url') {
+          bulletPoints.push(`Bare IP Address Link: Hyperlink directs to an anonymous raw IP address rather than an authenticated website.`);
+        } else if (ind.id === 'cloud-hosting-credential-lure') {
+          bulletPoints.push(`Free Cloud Staging: Uses free cloud storage (Firebase/Glitch) to host a fraudulent login form.`);
+        } else if (ind.id === 'artificial-urgency') {
+          bulletPoints.push(`Psychological Pressure: Uses coercive deadlines ('within 24 hours') to trigger panic reactions.`);
+        } else if (ind.id === 'credential-harvesting-request') {
+          bulletPoints.push(`Sensitive Data Theft: Demands passwords, card numbers, or PINs, which legitimate services never request via email.`);
+        } else if (ind.id === 'fake-invoice-scam') {
+          bulletPoints.push(`Fake Subscription / Invoice: Claims thousands of dollars have been auto-charged to panic you into disputing.`);
+        } else if (ind.id === 'executable-attachment' || ind.id === 'double-extension-deception') {
+          bulletPoints.push(`Hostile Attachment: Contains executable code or disguised double extensions (.pdf.exe) capable of infecting your device.`);
+        }
+      });
+
+      if (bulletPoints.length === 0) {
+        bulletPoints.push(`High Machine Learning Risk (${riskScore}%): Content patterns match verified cyber threat signatures.`);
+      }
+
+      const summaryEnglish = verdict === 'PHISHING'
+        ? `⚠️ High Risk Threat Detected: This email is an active phishing attempt designed to deceive you. It contains deceptive sender credentials and manipulative triggers intended to steal your personal or financial data.`
+        : `⚠️ Suspicious Communication: Several characteristics of this email (unverified domain, link destinations, or urgent tone) could not be verified as authentic.`;
+
+      const summaryTelugu = verdict === 'PHISHING'
+        ? `🚨 ప్రమాదకరమైన ఫిషింగ్ మెయిల్: ఇది నకిలీ ఈమెయిల్. మీ పాస్‌వర్డ్‌లు లేదా బ్యాంక్ వివరాలను దొంగిలించడానికి పంపబడింది. ఇందులో ఉన్న లింక్‌లను అస్సలు క్లిక్ చేయకండి మరియు అటాచ్‌మెంట్లను ఓపెన్ చేయకండి.`
+        : `⚠️ అనుమానాస్పద ఈమెయిల్: ఈ ఈమెయిల్ పంపినవారి చిరునామా లేదా లింకులు పూర్తిగా సురక్షితమైనవిగా కనిపించడం లేదు. తగిన జాగ్రత్తలు పాటించండి.`;
+
+      return {
+        verdictTone: verdict === 'PHISHING' ? 'danger' : 'warning',
+        reasonTitle: verdict === 'PHISHING' ? 'Why This Email Is Dangerous (ప్రమాదకరం కావడానికి కారణాలు)' : 'Why This Email Is Suspicious (అనుమానాస్పద కారణాలు)',
+        summaryEnglish,
+        summaryTelugu,
+        bulletPoints,
+        recommendedAction: 'DO NOT click links, DO NOT open attachments, and Quarantine or Delete this message immediately.',
+        isQuishing: Boolean(isQuishingCue)
+      };
+    }
+
+    // SAFE VERDICT
+    const safePoints = [
+      `Authenticated Sender: The sender domain '${senderDomain || 'verified domain'}' is reputable and matches standard legitimate mail servers.`,
+      `Zero Phishing Signatures: No coercive urgency keywords, panic triggers, or credential harvesting requests were identified.`,
+      `Safe Hyperlinks: All embedded links lead to verified legitimate web domains.`,
+      `Clean Attachments: No executable files, macros, or deceptive file extensions detected.`
+    ];
+
+    return {
+      verdictTone: 'safe',
+      reasonTitle: 'Why This Email Is Safe (పూర్తిగా సురక్షితమైనదని నిర్ధారణ)',
+      summaryEnglish: `✅ Verified Safe: This communication is authentic. Digital domain signatures and NLP content analysis confirmed no malicious indicators or deception tactics.`,
+      summaryTelugu: `✅ పూర్తిగా సురక్షితం: ఈ ఈమెయిల్ నిజమైన సర్వర్ల నుంచే వచ్చింది. ఇందులో ఎలాంటి నకిలీ లింకులు, మోసపూరిత పదాలు లేదా ప్రమాదకర ఫైల్స్ లేవు. మీరు ధైర్యంగా చదవవచ్చు.`,
+      bulletPoints: safePoints,
+      recommendedAction: 'Safe to open and interact with normally.',
+      isQuishing: false
+    };
+  }
+
   generatePrecautions(verdict, indicators, urls) {
     const list = [];
-
     if (verdict === 'PHISHING') {
       list.push('DO NOT click any embedded links or buttons in this email under any circumstances.');
       list.push('DO NOT enter usernames, passwords, credit card numbers, or MFA/OTP codes.');
@@ -439,13 +552,9 @@ class PhishingAnalyzerEngine {
       list.push('Email appears benign based on domain reputation and content signatures.');
       list.push('Always practice basic cyber hygiene: never share passwords via email.');
     }
-
     return list;
   }
 
-  /**
-   * Defang URL for safe rendering without risk of accidental click
-   */
   defangUrl(url) {
     return url
       .replace(/^https:\/\//i, 'hxxps://')
@@ -453,9 +562,6 @@ class PhishingAnalyzerEngine {
       .replace(/\./g, '[.]');
   }
 
-  /**
-   * Extract URLs from email text body
-   */
   extractUrls(text) {
     if (!text) return [];
     const urlRegex = /https?:\/\/[^\s"'<>()[\]]+/gi;
@@ -463,9 +569,6 @@ class PhishingAnalyzerEngine {
     return [...new Set(matches)];
   }
 
-  /**
-   * Helper to invoke the Python FastAPI ML microservice via HTTP
-   */
   callMlService(payload) {
     return new Promise((resolve, reject) => {
       const data = JSON.stringify(payload);

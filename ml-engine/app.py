@@ -154,19 +154,29 @@ def predict_phishing(payload: EmailPredictRequest):
 @app.post("/imap/test")
 def test_imap_connection(req: ImapConnectRequest):
     """Tests live connection to user's real email inbox."""
-    client = ImapClient(req.host, req.port, req.username, req.password, req.use_ssl)
-    return client.test_connection()
+    try:
+        client = ImapClient(req.host, req.port, req.username, req.password, req.use_ssl)
+        return client.test_connection()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 @app.post("/imap/fetch")
 def fetch_real_emails(req: ImapConnectRequest):
     """Fetches real incoming emails from user's inbox and runs ML scoring."""
-    client = ImapClient(req.host, req.port, req.username, req.password, req.use_ssl)
-    real_emails = client.fetch_recent_emails(folder=req.folder, limit=req.limit)
-    return {
-        "success": True,
-        "count": len(real_emails),
-        "emails": real_emails
-    }
+    try:
+        client = ImapClient(req.host, req.port, req.username, req.password, req.use_ssl)
+        real_emails = client.fetch_recent_emails(folder=req.folder, limit=req.limit)
+        return {
+            "success": True,
+            "count": len(real_emails),
+            "emails": real_emails
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "emails": []
+        }
 
 @app.post("/parse-eml")
 def parse_raw_eml_file(req: EmlParseRequest):

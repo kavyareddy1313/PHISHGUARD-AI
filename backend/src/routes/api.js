@@ -11,8 +11,8 @@ module.exports = function createApiRouter(emailService) {
   // List all scanned emails
   router.get('/emails', (req, res) => {
     try {
-      const { filter, search } = req.query;
-      const emails = emailService.getAllEmails(filter, search);
+      const { filter, search, accountId } = req.query;
+      const emails = emailService.getAllEmails(filter, search, accountId);
       res.json({ success: true, count: emails.length, emails });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -83,7 +83,10 @@ module.exports = function createApiRouter(emailService) {
             try {
               resolve(JSON.parse(data));
             } catch (e) {
-              reject(e);
+              resolve({
+                success: false,
+                error: 'Authentication failed. Please verify your Gmail address and 16-character Google App Password (myaccount.google.com/apppasswords).'
+              });
             }
           });
         });
@@ -111,53 +114,25 @@ module.exports = function createApiRouter(emailService) {
   router.post('/imap/test', async (req, res) => {
     try {
       const { host, port, username, password, useTls } = req.body;
-      const mlHost = new URL(emailService.analyzer.mlServiceUrl);
-      const payload = JSON.stringify({
+      const { runImapBridge } = require('../services/ImapBridge');
+      const result = await runImapBridge('test', {
         host: host || 'imap.gmail.com',
         port: port || 993,
         username,
         password,
         use_ssl: useTls !== false
       });
-
-      const result = await new Promise((resolve, reject) => {
-        const r = http.request({
-          hostname: mlHost.hostname,
-          port: mlHost.port || 8001,
-          path: '/imap/test',
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload)
-          },
-          timeout: 10000
-        }, (resp) => {
-          let data = '';
-          resp.on('data', chunk => data += chunk);
-          resp.on('end', () => {
-            try {
-              resolve(JSON.parse(data));
-            } catch (e) {
-              reject(e);
-            }
-          });
-        });
-        r.on('error', reject);
-        r.write(payload);
-        r.end();
-      });
-
       res.json(result);
     } catch (err) {
-      res.status(500).json({ success: false, error: err.message });
+      res.json({ success: false, error: err.message });
     }
   });
 
   // Sync Real Emails from User's Inbox immediately
   router.post('/imap/sync-now', async (req, res) => {
     try {
-      const { limit } = req.body;
-      const result = await emailService.syncRealEmails(limit || 10);
+      const { limit, accountId } = req.body;
+      const result = await emailService.syncRealEmails(limit || 10, accountId);
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -176,7 +151,10 @@ module.exports = function createApiRouter(emailService) {
             try {
               resolve(JSON.parse(data));
             } catch (e) {
-              reject(e);
+              resolve({
+                success: false,
+                error: 'Authentication failed. Please verify your Gmail address and 16-character Google App Password (myaccount.google.com/apppasswords).'
+              });
             }
           });
         }).on('error', reject);
@@ -206,7 +184,10 @@ module.exports = function createApiRouter(emailService) {
             try {
               resolve(JSON.parse(data));
             } catch (e) {
-              reject(e);
+              resolve({
+                success: false,
+                error: 'Authentication failed. Please verify your Gmail address and 16-character Google App Password (myaccount.google.com/apppasswords).'
+              });
             }
           });
         });
@@ -277,6 +258,63 @@ module.exports = function createApiRouter(emailService) {
       res.json({ success: true, message: 'Email synchronization settings updated', config: updated });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Multi-Account Management Routes
+  router.get('/accounts', (req, res) => {
+    try {
+      res.json({
+        success: true,
+        accounts: emailService.getAccounts(),
+        activeAccountId: emailService.activeAccountId
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/accounts', (req, res) => {
+    try {
+      const account = emailService.addAccount(req.body);
+      res.json({
+        success: true,
+        message: 'Email account connected successfully',
+        account,
+        accounts: emailService.getAccounts(),
+        activeAccountId: emailService.activeAccountId
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/accounts/:id/switch', (req, res) => {
+    try {
+      const activeAccount = emailService.switchAccount(req.params.id);
+      res.json({
+        success: true,
+        message: 'Switched active account',
+        activeAccount,
+        accounts: emailService.getAccounts(),
+        activeAccountId: emailService.activeAccountId
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  router.delete('/accounts/:id', (req, res) => {
+    try {
+      const accounts = emailService.deleteAccount(req.params.id);
+      res.json({
+        success: true,
+        message: 'Account removed',
+        accounts,
+        activeAccountId: emailService.activeAccountId
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
     }
   });
 

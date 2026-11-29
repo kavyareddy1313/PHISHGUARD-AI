@@ -25,11 +25,16 @@ trap cleanup SIGINT SIGTERM EXIT
 # 1. Start ML Microservice
 echo "⚡ [1/3] Starting Python ML Microservice on port 8001..."
 cd "$DIR/ml-engine"
+PYTHON_CMD="python3"
+if [ -f "$DIR/ml-engine/venv/bin/python3" ]; then
+    PYTHON_CMD="$DIR/ml-engine/venv/bin/python3"
+fi
+
 if [ ! -f "model/phishing_pipeline.pkl" ]; then
     echo "Training ML model pipeline..."
-    python3 train_model.py
+    $PYTHON_CMD train_model.py
 fi
-python3 app.py &
+$PYTHON_CMD app.py &
 ML_PID=$!
 
 # Wait for ML Engine to be ready

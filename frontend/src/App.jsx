@@ -61,6 +61,11 @@ export default function App() {
   const [urlScanResult, setUrlScanResult] = useState(null);
   const [isUrlScanning, setIsUrlScanning] = useState(false);
 
+  // Multi-Account Management state
+  const [accounts, setAccounts] = useState([]);
+  const [activeAccountId, setActiveAccountId] = useState(null);
+  const [isAccountDropdownOpen, setIsAccountDropdownOpen] = useState(false);
+
   // Email sync configuration state
   const [syncConfig, setSyncConfig] = useState({
     emailAddress: '',
@@ -78,22 +83,25 @@ export default function App() {
   const [isTestingImap, setIsTestingImap] = useState(false);
   const [imapTestResult, setImapTestResult] = useState(null);
   const [isFetchingReal, setIsFetchingReal] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
 
-  // Fetch emails, analytics, and ML model metrics
+  // Fetch emails, analytics, accounts, and ML model metrics
   const fetchData = async () => {
     setIsLoading(true);
     try {
-      const [emailRes, analyticsRes, syncRes, metricsRes] = await Promise.all([
+      const [emailRes, analyticsRes, syncRes, metricsRes, accountsRes] = await Promise.all([
         fetch(`${API_BASE}/emails`),
         fetch(`${API_BASE}/analytics`),
         fetch(`${API_BASE}/settings/email-sync`),
-        fetch(`${API_BASE}/model/metrics`)
+        fetch(`${API_BASE}/model/metrics`),
+        fetch(`${API_BASE}/accounts`)
       ]);
 
       const emailData = await emailRes.json();
       const analyticsData = await analyticsRes.json();
       const syncData = await syncRes.json();
       const metricsData = await metricsRes.json();
+      const accountsData = await accountsRes.json();
 
       if (emailData.success) {
         setEmails(emailData.emails);
@@ -110,10 +118,48 @@ export default function App() {
       if (metricsData.success && metricsData.metrics) {
         setModelMetrics(metricsData.metrics);
       }
+      if (accountsData.success && accountsData.accounts) {
+        setAccounts(accountsData.accounts);
+        setActiveAccountId(accountsData.activeAccountId);
+      }
     } catch (err) {
       console.error('Error fetching data:', err);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleSwitchAccount = async (accId) => {
+    try {
+      setIsLoading(true);
+      const res = await fetch(`${API_BASE}/accounts/${accId}/switch`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        setActiveAccountId(accId);
+        if (data.accounts) setAccounts(data.accounts);
+        await fetchData();
+      }
+    } catch (err) {
+      console.error('Error switching account:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleDeleteAccount = async (accId) => {
+    if (!window.confirm('Are you sure you want to disconnect this account?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/accounts/${accId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.success) {
+        setAccounts(data.accounts);
+        setActiveAccountId(data.activeAccountId);
+        fetchData();
+      } else {
+        alert(data.error);
+      }
+    } catch (err) {
+      alert(err.message);
     }
   };
 
@@ -222,7 +268,7 @@ export default function App() {
       const res = await fetch(`${API_BASE}/imap/sync-now`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ limit: 10 })
+        body: JSON.stringify({ limit: 5 })
       });
       const data = await res.json();
       if (data.success) {
@@ -241,11 +287,24 @@ export default function App() {
     }
   };
 
-  // Save Email Sync Settings
+  // Save Email Sync Settings & Add to Multi-Account Manager
   const handleSaveSyncSettings = async (e) => {
     if (e) e.preventDefault();
     setIsSyncSaving(true);
     try {
+      // 1. Add/update account in multi-account repository
+      const accRes = await fetch(`${API_BASE}/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(syncConfig)
+      });
+      const accData = await accRes.json();
+      if (accData.success) {
+        setAccounts(accData.accounts);
+        setActiveAccountId(accData.activeAccountId);
+      }
+
+      // 2. Also update sync-config
       const res = await fetch(`${API_BASE}/settings/email-sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -254,8 +313,9 @@ export default function App() {
       const data = await res.json();
       if (data.success) {
         setSyncConfig((prev) => ({ ...prev, ...data.config }));
-        alert('Personal email settings saved successfully!');
+        alert('Personal email account connected and added to your inboxes!');
         setIsConnectModalOpen(false);
+        fetchData();
       }
     } catch (err) {
       console.error('Sync save error:', err);
@@ -460,6 +520,57 @@ export default function App() {
 
         {/* Action Buttons */}
         <div className="nav-actions">
+          {/* Multi-Account Switcher */}
+          {accounts.length > 0 && (
+            <div className="account-switcher-box">
+              <button
+                className="account-pill-btn"
+                onClick={() => setIsAccountDropdownOpen(!isAccountDropdownOpen)}
+                title="Switch active Gmail account"
+              >
+                <Globe size={13} color="#7c3aed" />
+                <span>{accounts.find(a => a.id === activeAccountId)?.emailAddress || 'Inboxes'}</span>
+                <span style={{ fontSize: '0.65rem', marginLeft: 2 }}>▼</span>
+              </button>
+
+              {isAccountDropdownOpen && (
+                <div className="account-dropdown-menu">
+                  <div className="account-dropdown-header">
+                    Connected Inboxes ({accounts.length})
+                  </div>
+                  {accounts.map((acc) => (
+                    <div
+                      key={acc.id}
+                      className={`account-dropdown-item ${acc.id === activeAccountId ? 'active' : ''}`}
+                      onClick={() => {
+                        handleSwitchAccount(acc.id);
+                        setIsAccountDropdownOpen(false);
+                      }}
+                    >
+                      <div className="account-dropdown-item-info">
+                        <span className="account-item-email">{acc.emailAddress}</span>
+                        <span className="account-item-sub">
+                          {acc.provider} • {acc.hasPassword ? 'Protected' : 'Setup Required'}
+                        </span>
+                      </div>
+                      {acc.id === activeAccountId && <CheckCircle size={15} color="#16a34a" />}
+                    </div>
+                  ))}
+                  <div
+                    className="account-dropdown-item"
+                    style={{ borderTop: '1px solid #f1f5f9', marginTop: 4, color: '#7c3aed', fontWeight: 600 }}
+                    onClick={() => {
+                      setIsAccountDropdownOpen(false);
+                      setIsConnectModalOpen(true);
+                    }}
+                  >
+                    <span>+ Add Another Gmail Account</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             className="btn btn-secondary"
             onClick={fetchData}
@@ -473,7 +584,7 @@ export default function App() {
             onClick={() => setIsConnectModalOpen(true)}
             style={{ fontWeight: 700 }}
           >
-            <Inbox size={15} /> Connect My Gmail
+            <Inbox size={15} /> Add / Manage Accounts
           </button>
 
           <button
@@ -818,6 +929,100 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* HUMAN-READABLE EXPLAINABLE AI VERDICT (Why Dangerous / Why Safe) */}
+                  {currentScan?.humanExplanation && (
+                    <div className={`human-verdict-card ${currentScan.humanExplanation.verdictTone}`}>
+                      <div className="human-verdict-top">
+                        <div className="human-verdict-title-box">
+                          {currentScan.humanExplanation.verdictTone === 'danger' ? (
+                            <ShieldAlert size={22} color="#dc2626" />
+                          ) : currentScan.humanExplanation.verdictTone === 'warning' ? (
+                            <AlertTriangle size={22} color="#d97706" />
+                          ) : (
+                            <ShieldCheck size={22} color="#16a34a" />
+                          )}
+                          <div className="human-verdict-title">
+                            {currentScan.humanExplanation.reasonTitle}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          {currentScan.humanExplanation.isQuishing && (
+                            <span className="badge" style={{ background: '#7c3aed', color: 'white', fontWeight: 700 }}>
+                              📱 Quishing (QR Scam)
+                            </span>
+                          )}
+                          <span className="human-verdict-badge">
+                            ✨ Plain Language AI Briefing
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* English Natural Language Explanation */}
+                      <div className="human-verdict-summary-en">
+                        {currentScan.humanExplanation.summaryEnglish}
+                      </div>
+
+                      {/* Telugu Natural Language Explanation */}
+                      {currentScan.humanExplanation.summaryTelugu && (
+                        <div className="human-verdict-summary-te">
+                          <strong>తెలుగు వివరణ: </strong> {currentScan.humanExplanation.summaryTelugu}
+                        </div>
+                      )}
+
+                      {/* Key Reasons / Proof Checklist */}
+                      {currentScan.humanExplanation.bulletPoints && currentScan.humanExplanation.bulletPoints.length > 0 && (
+                        <div className="human-bullet-list">
+                          {currentScan.humanExplanation.bulletPoints.map((pt, pidx) => (
+                            <div key={pidx} className="human-bullet-item">
+                              {currentScan.humanExplanation.verdictTone === 'safe' ? (
+                                <CheckCircle size={15} color="#16a34a" style={{ flexShrink: 0, marginTop: 2 }} />
+                              ) : (
+                                <AlertTriangle size={15} color="#dc2626" style={{ flexShrink: 0, marginTop: 2 }} />
+                              )}
+                              <span>{pt}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* 1-Click Action Bar */}
+                      <div className="human-action-bar">
+                        <button
+                          className="human-action-btn quarantine"
+                          onClick={() => handleToggleQuarantine(selectedEmail.id)}
+                        >
+                          <Lock size={13} />
+                          {selectedEmail.isQuarantined ? 'Release Quarantine' : '1-Click Quarantine'}
+                        </button>
+
+                        <button
+                          className="human-action-btn defang"
+                          onClick={() => handleDefangLinks(selectedEmail.id)}
+                        >
+                          <ShieldCheck size={13} /> 1-Click Defang Links
+                        </button>
+
+                        <button
+                          className="human-action-btn secondary"
+                          onClick={() => {
+                            const briefing = `${currentScan.humanExplanation.reasonTitle}\n\n${currentScan.humanExplanation.summaryEnglish}\n\nతెలుగు: ${currentScan.humanExplanation.summaryTelugu}\n\nKey Points:\n- ${currentScan.humanExplanation.bulletPoints.join('\n- ')}\n\nRecommended Action: ${currentScan.humanExplanation.recommendedAction}`;
+                            navigator.clipboard.writeText(briefing);
+                            alert('Copied Security Analyst Briefing to clipboard!');
+                          }}
+                        >
+                          📋 Copy Briefing
+                        </button>
+
+                        <button
+                          className="human-action-btn secondary"
+                          onClick={() => handleExportIncidentReport(selectedEmail)}
+                        >
+                          <Download size={13} /> Export Threat Card
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Subscore bars */}
                   <div className="subscore-group">
                     <div className="subscore-row">
@@ -1057,12 +1262,74 @@ export default function App() {
               </div>
               <div>
                 <h2 style={{ fontSize: '1.4rem', fontWeight: 800, color: '#0f172a' }}>
-                  Connect Your Personal Email
+                  Multi-Account Email Integration
                 </h2>
                 <p style={{ fontSize: '0.86rem', color: '#64748b' }}>
-                  Link your real Gmail, Outlook, or Yahoo account to scan actual incoming emails with
-                  FishGuard AI.
+                  Link unlimited personal or enterprise Gmail/Outlook accounts to scan real emails in real-time.
                 </p>
+              </div>
+            </div>
+
+            {/* Connected Accounts Manager (Unlimited Multi-Account support) */}
+            <div style={{ marginBottom: 28, background: '#fdfcff', border: '1px solid #ede9fe', borderRadius: 12, padding: 18 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+                <h3 style={{ fontSize: '1.02rem', fontWeight: 700, color: '#0f172a', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Inbox size={17} color="#7c3aed" /> Connected Inboxes ({accounts.length})
+                </h3>
+                <span style={{ fontSize: '0.76rem', color: '#7c3aed', background: '#ede9fe', padding: '3px 10px', borderRadius: 12, fontWeight: 600 }}>
+                  ✨ Unlimited Account Switching Active
+                </span>
+              </div>
+
+              <div className="accounts-card-grid">
+                {accounts.map((acc) => (
+                  <div key={acc.id} className={`account-item-card ${acc.id === activeAccountId ? 'is-active' : ''}`}>
+                    <div className="account-card-header">
+                      <div>
+                        <div className="account-card-email">{acc.emailAddress}</div>
+                        <div className="account-card-provider">{acc.provider} • Port {acc.imapPort}</div>
+                      </div>
+                      {acc.id === activeAccountId ? (
+                        <span className="badge badge-safe">ACTIVE INBOX</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                          onClick={() => handleSwitchAccount(acc.id)}
+                        >
+                          Switch
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ fontSize: '0.75rem', color: '#64748b' }}>
+                      Status: {acc.hasPassword ? '🔑 Credentials saved' : '⚠️ Password not set'}
+                    </div>
+
+                    <div className="account-card-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+                        onClick={handleFetchRealEmails}
+                        disabled={isFetchingReal}
+                      >
+                        {isFetchingReal ? 'Syncing...' : 'Sync Real Emails'}
+                      </button>
+                      {accounts.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          style={{ padding: '4px 8px', fontSize: '0.75rem', color: '#dc2626', borderColor: '#fca5a5' }}
+                          onClick={() => handleDeleteAccount(acc.id)}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -1111,15 +1378,29 @@ export default function App() {
               </div>
 
               <div className="form-group">
-                <label className="form-label">16-Character Google App Password</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <label className="form-label" style={{ margin: 0 }}>16-Character Google App Password</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    style={{ background: 'none', border: 'none', color: '#6366f1', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}
+                  >
+                    <Eye size={13} /> {showPassword ? 'Hide' : 'Show Password'}
+                  </button>
+                </div>
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   className="input-field"
-                  placeholder="Enter 16-character App Password"
+                  placeholder="e.g. abcd efgh ijkl mnop"
                   value={syncConfig.password}
                   onChange={(e) => setSyncConfig({ ...syncConfig, password: e.target.value })}
                   required
                 />
+                {/[^\x00-\x7F]/.test(syncConfig.password) && (
+                  <div style={{ color: '#dc2626', fontSize: '0.76rem', marginTop: 4 }}>
+                    ⚠️ Warning: You pasted masked bullet dots (••••)! Please enter real English letters.
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
@@ -1171,7 +1452,7 @@ export default function App() {
                   {imapTestResult.success ? (
                     <div>✅ {imapTestResult.message}</div>
                   ) : (
-                    <div>❌ {imapTestResult.error}</div>
+                    <div>❌ {String(imapTestResult.error || imapTestResult.message || 'Authentication failed. Please verify your 16-character Google App Password.')}</div>
                   )}
                 </div>
               )}
@@ -1528,14 +1809,28 @@ export default function App() {
             </div>
 
             <div className="form-group">
-              <label className="form-label">16-Character App Password</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="form-label" style={{ margin: 0 }}>16-Character App Password</label>
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  style={{ background: 'none', border: 'none', color: '#6366f1', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}
+                >
+                  <Eye size={13} /> {showPassword ? 'Hide' : 'Show Password'}
+                </button>
+              </div>
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 className="input-field"
                 placeholder="abcd efgh ijkl mnop"
                 value={syncConfig.password}
                 onChange={(e) => setSyncConfig({ ...syncConfig, password: e.target.value })}
               />
+              {/[^\x00-\x7F]/.test(syncConfig.password) && (
+                <div style={{ color: '#dc2626', fontSize: '0.76rem', marginTop: 4 }}>
+                  ⚠️ Warning: You pasted masked bullet dots (••••)! Please enter real English letters.
+                </div>
+              )}
             </div>
 
             {imapTestResult && (
@@ -1553,7 +1848,7 @@ export default function App() {
                 {imapTestResult.success ? (
                   <span>✅ {imapTestResult.message}</span>
                 ) : (
-                  <span>❌ {imapTestResult.error}</span>
+                  <span>❌ {String(imapTestResult.error || imapTestResult.message || 'Authentication failed. For Gmail, please ensure 2-Step Verification is active and use a 16-character Google App Password (myaccount.google.com/apppasswords), NOT your normal password.')}</span>
                 )}
               </div>
             )}
